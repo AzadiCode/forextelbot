@@ -24,7 +24,7 @@ import requests
 from flask import Flask, request  # request را اضافه کنید
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Chat
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     ContextTypes, filters, MessageHandler,
@@ -1390,13 +1390,13 @@ async def _resolve_round(app: Application, rnd: dict):
     cloud.save(force=True)
 
 
-async def broadcast_message(app: Application, text: str, admin_uid: int):
-    """ارسال پیام همگانی به همه کاربران در پس‌زمینه"""
+async def broadcast_message(app: Application, from_chat_id: int, message_id: int, admin_uid: int):
+    """ارسال همگانی در پس‌زمینه: پیام ادمین عیناً کپی می‌شود (متن، عکس، ویدیو، کپشن و همه‌ی قالب‌ها مثل بولد/لینک/اسپویلر)."""
     users = cloud.get_all_users()
     sent = 0
     failed = 0
     blocked = 0
-    
+
     await app.bot.send_message(
         chat_id=admin_uid,
         text=f"📢 <b>شروع ارسال همگانی...</b>\n\n"
@@ -1404,28 +1404,32 @@ async def broadcast_message(app: Application, text: str, admin_uid: int):
              f"⏳ لطفاً صبر کنید...",
         parse_mode=ParseMode.HTML,
     )
-    
+
     for u in users:
         uid_str = u.get("uid_str") or str(u.get("uid"))
         if not uid_str.isdigit():
             continue
-        
-        try:
-            await app.bot.send_message(
-                chat_id=int(uid_str),
-                text=text,
-                parse_mode=ParseMode.HTML,
-            )
-            sent += 1
-            await asyncio.sleep(NOTIFY_SEND_DELAY)
-        except Forbidden:
-            blocked += 1  # کاربر ربات را بلاک کرده
-        except BadRequest:
-            failed += 1  # پیام نامعتبر بود
-        except Exception:
-            failed += 1
-    
-    # ارسال گزارش نهایی به ادمین
+
+        for attempt in range(2):
+            try:
+                await app.bot.copy_message(
+                    chat_id=int(uid_str),
+                    from_chat_id=from_chat_id,
+                    message_id=message_id,
+                )
+                sent += 1
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(float(e.retry_after) + 1)   # محدودیت تلگرام؛ صبر و یک بار دیگر
+            except Forbidden:
+                blocked += 1  # کاربر ربات را بلاک کرده
+                break
+            except Exception:
+                failed += 1
+                break
+        await asyncio.sleep(NOTIFY_SEND_DELAY)
+
+    total = max(len(users), 1)
     await app.bot.send_message(
         chat_id=admin_uid,
         text=f"✅ <b>ارسال همگانی به پایان رسید!</b>\n\n"
@@ -1433,7 +1437,7 @@ async def broadcast_message(app: Application, text: str, admin_uid: int):
              f"✅ ارسال موفق: <b>{sent}</b>\n"
              f"⛔️ بلاک‌کرده: <b>{blocked}</b>\n"
              f"❌ خطا: <b>{failed}</b>\n\n"
-             f"🎯 <b>نرخ موفقیت:</b> {round(sent / len(users) * 100, 1)}%",
+             f"🎯 <b>نرخ موفقیت:</b> {round(sent / total * 100, 1)}%",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2078,8 +2082,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await q.edit_message_text(
             "📢 <b>ارسال همگانی به همه کاربران</b>\n\n"
-            "پیام خود را بنویسید (می‌توانید از فرمت HTML استفاده کنید):\n"
-            "مثال: <code>&lt;b&gt;متن بولد&lt;/b&gt;</code>\n\n"
+            "پیامت رو بفرست یا از جای دیگه فوروارد کن (متن، عکس، ویدیو، فایل...).\n"
+            "دقیقاً با همون قالب (بولد، لینک، کپشن و...) برای همه ارسال می‌شه؛ نیازی به تگ HTML نیست.\n\n"
             "⚠️ این پیام به پی‌وی تمام کاربران ارسال می‌شود.\n"
             "برای لغو <code>/cancel</code> بزنید.",
             parse_mode=ParseMode.HTML,
@@ -2138,6 +2142,10 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text_in = (update.message.text or "").strip()
     awaiting = ctx.user_data.get("awaiting")
 
+    # پیام غیرمتنی (عکس/ویدیو/فایل...) فقط برای ارسال همگانی پذیرفته می‌شود
+    if not update.message.text and awaiting != "broadcast_text":
+        return
+
     if text_in == "/cancel":
         ctx.user_data.pop("awaiting", None)
         await update.message.reply_text("❌ لغو شد.", reply_markup=kb_admin_main())
@@ -2153,7 +2161,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         # اجرای ارسال در پس‌زمینه
-        asyncio.create_task(broadcast_message(ctx.application, text_in, uid))
+        asyncio.create_task(broadcast_message(ctx.application, update.message.chat_id, update.message.message_id, uid))
         return
 
     # ارسال به کاربر خاص - مرحله ۱: دریافت آیدی
@@ -2849,7 +2857,9 @@ def main():
     app.add_handler(CommandHandler("cancelround", cmd_cancelround))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, on_message))
+    app.add_handler(MessageHandler(
+        (filters.TEXT | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL
+         | filters.AUDIO | filters.VOICE) & filters.ChatType.PRIVATE, on_message))
     app.add_error_handler(on_error)
 
     # ── Signal Handlers ──────────────────────────────────────────
